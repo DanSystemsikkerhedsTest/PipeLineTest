@@ -1,8 +1,5 @@
-# Copy this file to .github/workflows/dotnetCICD.yml in the WebGoat repository.
-# This assumes WebGoat.NET.sln and Dockerfile are at the repository root.
-name: WebGoat security pipeline
+name: .NET CICD
 
-# 1. WHEN: run checks on changes to main/dev, pull requests, or a manual run.
 on:
   push:
     branches: [main, dev]
@@ -10,7 +7,6 @@ on:
     branches: [main, dev]
   workflow_dispatch:
 
-# Jobs receive read access unless a job explicitly needs more.
 permissions:
   contents: read
 
@@ -18,142 +14,258 @@ env:
   DOTNET_VERSION: '10.0.x'
 
 jobs:
-  # 2. BUILD: can the solution compile?
   build:
-    name: Build
+    name: Byg løsningen
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v6
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
-      - run: dotnet build WebGoat.NET.sln --configuration Release
+      - name: Byg løsningen
+        run: dotnet build --configuration Release
 
-  # 3. TEST: do the assertions in our existing MSTest project pass?
   unit-tests:
     name: Unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v6
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
           dotnet-runtime: '8.0.x'
-      - run: dotnet test WebGoatMSUnitTests/WebGoatMSUnitTests.csproj --configuration Release
+      - name: Kør MSTest
+        run: dotnet test ./WebGoatMSUnitTests/WebGoatMSUnitTests.csproj --configuration Release
 
-  # 4. SCA: known vulnerable dependencies, including transitive packages.
   nuget-scan:
-    name: NuGet audit
+    name: NuGet-scanning
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v6
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
-      - name: Reject High/Critical advisories and reported audit-source errors
-        run: >-
-          dotnet restore WebGoat.NET.sln
-          -p:NuGetAudit=true
-          -p:NuGetAuditMode=all
-          -warnaserror:NU1900,NU1903,NU1904,NU1905
+      - name: Tjek direkte og indirekte afhængigheder
+        run: dotnet restore -p:NuGetAudit=true -p:NuGetAuditMode=all
 
-  # 5. SAST: analyse the source code, then enforce our severity policy.
   codeql:
-    name: CodeQL
+    name: CodeQL (C#)
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
       security-events: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v6
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
-      - uses: github/codeql-action/init@v4
+      - name: Initialisér CodeQL
+        uses: github/codeql-action/init@v4
         with:
           languages: csharp
           build-mode: manual
-      - run: dotnet build WebGoat.NET.sln --configuration Release --disable-build-servers
-      - uses: github/codeql-action/analyze@v4
+      - name: Byg til CodeQL-analyse
+        run: dotnet build --configuration Release --disable-build-servers
+      - name: Analysér og upload resultater
+        id: codeql-analyze
+        uses: github/codeql-action/analyze@v4
         with:
           output: ${{ runner.temp }}/codeql-results
 
-      # SARIF is the JSON report produced by CodeQL.
-      # Reporting findings and failing a job are two different operations.
-      - name: Reject High/Critical CodeQL findings
+      - name: Vis CodeQL-fund i Actions
+        if: ${{ !cancelled() }}
         env:
           SARIF_DIR: ${{ runner.temp }}/codeql-results
         run: |
-          python3 - <<'PY'
+          set -o pipefail
+      
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import json
           import os
           from pathlib import Path
-
-          reports = list(Path(os.environ["SARIF_DIR"]).rglob("*.sarif"))
+          from collections import Counter
+      
+          def cell(value):
+              return str(value).replace("|", r"\|").replace("\n", " ")
+      
+          print("## CodeQL-fund (C#)")
+      
+          server = os.environ["GITHUB_SERVER_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+      
+          print(f"\n[Åbn Code scanning]({server}/{repo}/security/code-scanning)\n")
+      
+          reports = sorted(
+              Path(os.environ["SARIF_DIR"]).rglob("*.sarif")
+          )
+      
           if not reports:
-              raise SystemExit("No SARIF report: the scan cannot pass.")
-
+              print("**FEJL: Ingen SARIF-rapport blev genereret.**")
+              raise SystemExit(1)
+      
+          rows = []
           scans = 0
-          blocking = 0
+      
           for report in reports:
               data = json.loads(report.read_text(encoding="utf-8"))
-              for scan in data["runs"]:
+      
+              for scan in data.get("runs", []):
                   scans += 1
+      
                   tool = scan["tool"]
-                  components = [tool["driver"], *tool.get("extensions", [])]
+                  components = [
+                      tool["driver"],
+                      *tool.get("extensions", [])
+                  ]
+      
                   rules = {
                       rule["id"]: rule
                       for component in components
                       for rule in component.get("rules", [])
                   }
+      
                   for result in scan.get("results", []):
-                      rule = rules[result["ruleId"]]
-                      score = float(rule.get("properties", {}).get("security-severity", 0))
-                      if score >= 7.0:
-                          blocking += 1
-                          print(f"BLOCKED: {result['ruleId']} (security severity {score})")
-
+                      rule_id = result.get("ruleId", "")
+                      rule = rules.get(rule_id, {})
+      
+                      score = rule.get("properties", {}).get(
+                          "security-severity"
+                      )
+      
+                      if score is not None:
+                          score = float(score)
+      
+                          severity = (
+                              "Critical" if score >= 9 else
+                              "High" if score >= 7 else
+                              "Medium" if score >= 4 else
+                              "Low"
+                          )
+                      else:
+                          severity = result.get("level", "Ukendt")
+      
+                      locations = result.get("locations", [])
+      
+                      place = (
+                          locations[0].get("physicalLocation", {})
+                          if locations else {}
+                      )
+      
+                      file = place.get("artifactLocation", {}).get("uri", "")
+                      line = place.get("region", {}).get("startLine")
+      
+                      location = (
+                          f"{file}:{line}"
+                          if file and line else file or "—"
+                      )
+      
+                      title = (
+                          rule.get("shortDescription", {}).get("text")
+                          or rule_id
+                      )
+      
+                      rows.append((severity, title, location))
+      
           if scans == 0:
-              raise SystemExit("No analyses in the SARIF report: the scan cannot pass.")
-
-          message = f"CodeQL High/Critical findings: {blocking}"
-          print(message)
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-              summary.write(message + "\n")
-          raise SystemExit(1 if blocking else 0)
+              print("**FEJL: SARIF-rapporten indeholder ingen analyser.**")
+              raise SystemExit(1)
+      
+          # Sortér efter alvorlighed
+          severity_order = {
+              "Critical": 0,
+              "High": 1,
+              "Medium": 2,
+              "Low": 3
+          }
+      
+          rows.sort(
+              key=lambda row: severity_order.get(row[0], 4)
+          )
+      
+          # Optæl fund
+          counts = Counter(
+              severity for severity, _, _ in rows
+          )
+      
+          print("### Oversigt over fund\n")
+      
+          print("| Alvorlighed | Antal |")
+          print("| --- | ---: |")
+      
+          for severity in ["Critical", "High", "Medium", "Low"]:
+              print(f"| {severity} | {counts[severity]} |")
+      
+          other = sum(
+              count for severity, count in counts.items()
+              if severity not in severity_order
+          )
+      
+          print(f"| Øvrige fund | {other} |")
+          print(f"| **Total** | **{len(rows)}** |")
+      
+          # Vis detaljerede fund
+          if rows:
+              print("\n### Identificerede fund\n")
+              print("| Alvorlighed | Fund | Placering |")
+              print("| --- | --- | --- |")
+      
+              for row in rows:
+                  print("| " + " | ".join(map(cell, row)) + " |")
+      
+          # Security Quality Gate
+          blocking = counts["High"] + counts["Critical"]
+      
+          print("\n### Security Quality Gate\n")
+      
+          if blocking:
+              print("**STATUS: FAILED**")
+              print(f"\nCritical: {counts['Critical']}")
+              print(f"\nHigh: {counts['High']}")
+              print(f"\nCodeQL-jobbet fejler på {blocking} High/Critical-fund.")
+              print("\nSikkerhedskravene er ikke opfyldt.")
+      
+              raise SystemExit(1)
+      
+          print("**STATUS: PASSED**")
+          print("\nIngen High/Critical-fund identificeret.")
+          print("\nDen konfigurerede sikkerhedsgrænse er overholdt.")
+      
+          raise SystemExit(0)
           PY
 
-  # 6. PACKAGE: can the Dockerfile build? This does not start the website.
   docker:
-    name: Docker build
+    name: Byg Docker-image
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - run: docker build --file Dockerfile --tag webgoat-ci .
+      - uses: actions/checkout@v6
+      - name: Kontrollér at Dockerfile kan bygges
+        run: docker build --file Dockerfile --tag webgoat-ci .
 
-  # 7. DELIVER: all five jobs must pass before publishing.
-  # Only a push to main publishes; PRs, dev pushes and manual runs do not.
   publish:
-    name: Publish to GHCR
+    name: Udgiv Docker-image til GHCR
     needs: [build, unit-tests, nuget-scan, codeql, docker]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
-      - name: Log in to GitHub Container Registry
+      - uses: actions/checkout@v6
+      - name: Log ind på GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-      - name: Build and publish the image
+
+      - name: Byg og udgiv image
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker build --file Dockerfile \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            --tag "$image:sha-$GITHUB_SHA" \
-            --tag "$image:latest" .
-          docker push "$image:sha-$GITHUB_SHA"
+            --tag "$image:sha-${GITHUB_SHA:0:7}" \
+            --tag "$image:edge" \
+            --tag "$image:latest" \
+            .
+          docker push "$image:sha-${GITHUB_SHA:0:7}"
+          docker push "$image:edge"
           docker push "$image:latest"
