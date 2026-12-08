@@ -1,0 +1,159 @@
+# Copy this file to .github/workflows/dotnetCICD.yml in the WebGoat repository.
+# This assumes WebGoat.NET.sln and Dockerfile are at the repository root.
+name: WebGoat security pipeline
+
+# 1. WHEN: run checks on changes to main/dev, pull requests, or a manual run.
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+# Jobs receive read access unless a job explicitly needs more.
+permissions:
+  contents: read
+
+env:
+  DOTNET_VERSION: '10.0.x'
+
+jobs:
+  # 2. BUILD: can the solution compile?
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - run: dotnet build WebGoat.NET.sln --configuration Release
+
+  # 3. TEST: do the assertions in our existing MSTest project pass?
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+          dotnet-runtime: '8.0.x'
+      - run: dotnet test WebGoatMSUnitTests/WebGoatMSUnitTests.csproj --configuration Release
+
+  # 4. SCA: known vulnerable dependencies, including transitive packages.
+  nuget-scan:
+    name: NuGet audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - name: Reject High/Critical advisories and reported audit-source errors
+        run: >-
+          dotnet restore WebGoat.NET.sln
+          -p:NuGetAudit=true
+          -p:NuGetAuditMode=all
+          -warnaserror:NU1900,NU1903,NU1904,NU1905
+
+  # 5. SAST: analyse the source code, then enforce our severity policy.
+  codeql:
+    name: CodeQL
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: csharp
+          build-mode: manual
+      - run: dotnet build WebGoat.NET.sln --configuration Release --disable-build-servers
+      - uses: github/codeql-action/analyze@v4
+        with:
+          output: ${{ runner.temp }}/codeql-results
+
+      # SARIF is the JSON report produced by CodeQL.
+      # Reporting findings and failing a job are two different operations.
+      - name: Reject High/Critical CodeQL findings
+        env:
+          SARIF_DIR: ${{ runner.temp }}/codeql-results
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          reports = list(Path(os.environ["SARIF_DIR"]).rglob("*.sarif"))
+          if not reports:
+              raise SystemExit("No SARIF report: the scan cannot pass.")
+
+          scans = 0
+          blocking = 0
+          for report in reports:
+              data = json.loads(report.read_text(encoding="utf-8"))
+              for scan in data["runs"]:
+                  scans += 1
+                  tool = scan["tool"]
+                  components = [tool["driver"], *tool.get("extensions", [])]
+                  rules = {
+                      rule["id"]: rule
+                      for component in components
+                      for rule in component.get("rules", [])
+                  }
+                  for result in scan.get("results", []):
+                      rule = rules[result["ruleId"]]
+                      score = float(rule.get("properties", {}).get("security-severity", 0))
+                      if score >= 7.0:
+                          blocking += 1
+                          print(f"BLOCKED: {result['ruleId']} (security severity {score})")
+
+          if scans == 0:
+              raise SystemExit("No analyses in the SARIF report: the scan cannot pass.")
+
+          message = f"CodeQL High/Critical findings: {blocking}"
+          print(message)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(message + "\n")
+          raise SystemExit(1 if blocking else 0)
+          PY
+
+  # 6. PACKAGE: can the Dockerfile build? This does not start the website.
+  docker:
+    name: Docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build --file Dockerfile --tag webgoat-ci .
+
+  # 7. DELIVER: all five jobs must pass before publishing.
+  # Only a push to main publishes; PRs, dev pushes and manual runs do not.
+  publish:
+    name: Publish to GHCR
+    needs: [build, unit-tests, nuget-scan, codeql, docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build and publish the image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker build --file Dockerfile \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --tag "$image:sha-$GITHUB_SHA" \
+            --tag "$image:latest" .
+          docker push "$image:sha-$GITHUB_SHA"
+          docker push "$image:latest"
